@@ -95,6 +95,8 @@ textarea { resize: vertical; }
 
 .photo-actions { display: flex; gap: 8px; }
 .photo-actions .btn { flex: 1; }
+.file-btn { position: relative; overflow: hidden; }
+.file-overlay { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 0; padding: 0; border: 0; }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
 .gallery:empty { display: none; }
 .photo { position: relative; aspect-ratio: 1; border-radius: 8px; overflow: hidden; background: #e7eaee; }

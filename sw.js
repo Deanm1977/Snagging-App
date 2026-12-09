@@ -1,5 +1,5 @@
 // Keeps the app working with no signal on site.
-const CACHE = 'snagging-v1';
+const CACHE = 'snagging-v2';
 const FILES = [
   './',
   './index.html',

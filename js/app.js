@@ -77,14 +77,33 @@ async function nextRef(projectId) {
 }
 
 // Shrinks a camera photo so hundreds of them fit on a phone.
+async function loadImage(file) {
+  try {
+    return await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    // Older iPhones: fall back to an <img> element.
+    const src = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      return img;
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(src), 1000);
+    }
+  }
+}
+
 async function compressImage(file, maxSize = 1600, quality = 0.8) {
   try {
-    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const scale = Math.min(1, maxSize / Math.max(bmp.width, bmp.height));
+    const img = await loadImage(file);
+    const w = img.width || img.naturalWidth;
+    const hgt = img.height || img.naturalHeight;
+    const scale = Math.min(1, maxSize / Math.max(w, hgt));
     const canvas = document.createElement('canvas');
-    canvas.width = Math.round(bmp.width * scale);
-    canvas.height = Math.round(bmp.height * scale);
-    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(hgt * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
     return await new Promise((res) => canvas.toBlob((b) => res(b || file), 'image/jpeg', quality));
   } catch {
     return file;
@@ -278,8 +297,12 @@ async function viewSnag(projectId, snagId) {
   const isNew = snagId === 'new';
   const lastLocation = await db.getSetting('lastLocation:' + projectId, '');
   const defaultAssignee = await db.getSetting('defaultAssignee', '');
+  // If the phone reloaded the page while the camera was open, pick up the photos already taken.
+  const draftKey = 'draftSnag:' + projectId;
+  const draft = isNew ? await db.getSetting(draftKey) : null;
+  const draftPhotos = draft ? (await db.getByIndex('photos', 'snagId', draft.id)).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
   const s = isNew
-    ? { id: db.uid(), projectId, ref: await nextRef(projectId), title: '', description: '', location: lastLocation, trade: 'Electrical', priority: 'Medium', status: 'Open', assignee: defaultAssignee, dueDate: '', photoIds: [], history: [] }
+    ? { id: draftPhotos.length ? draft.id : db.uid(), projectId, ref: draftPhotos.length ? draft.ref : await nextRef(projectId), title: '', description: '', location: lastLocation, trade: 'Electrical', priority: 'Medium', status: 'Open', assignee: defaultAssignee, dueDate: '', photoIds: [], history: [] }
     : await db.get('snags', snagId);
   if (!s) return go(`#/project/${projectId}`);
   setHeader(isNew ? `New snag #${s.ref}` : `Snag #${s.ref}`, `#/project/${projectId}`);
@@ -288,7 +311,7 @@ async function viewSnag(projectId, snagId) {
   if (s.trade && !trades.includes(s.trade)) trades.push(s.trade);
 
   // Photos are saved straight away so nothing is lost if the phone locks.
-  const pendingPhotoIds = [...(s.photoIds || [])];
+  const pendingPhotoIds = isNew ? draftPhotos.map((p) => p.id) : [...(s.photoIds || [])];
   const gallery = h('div', { class: 'gallery' });
 
   async function renderGallery() {
@@ -313,29 +336,42 @@ async function viewSnag(projectId, snagId) {
   }
 
   async function addPhotos(files) {
-    for (const f of files) {
-      const blob = await compressImage(f);
-      const pid = db.uid();
-      await db.put('photos', { id: pid, snagId: s.id, blob, createdAt: new Date().toISOString() });
-      pendingPhotoIds.push(pid);
-    }
-    if (!isNew) {
-      s.photoIds = [...pendingPhotoIds];
-      await db.put('snags', s);
+    toast(files.length > 1 ? `Adding ${files.length} photos…` : 'Adding photo…');
+    try {
+      for (const f of files) {
+        const blob = await compressImage(f);
+        const pid = db.uid();
+        await db.put('photos', { id: pid, snagId: s.id, blob, createdAt: new Date().toISOString() });
+        pendingPhotoIds.push(pid);
+      }
+      if (isNew) await db.setSetting(draftKey, { id: s.id, ref: s.ref });
+      else {
+        s.photoIds = [...pendingPhotoIds];
+        await db.put('snags', s);
+      }
+    } catch (err) {
+      console.error(err);
+      toast('Could not save the photo: ' + err.message);
     }
     renderGallery();
   }
 
-  const camInput = h('input', { type: 'file', accept: 'image/*', capture: 'environment', hidden: true, onchange: (e) => addPhotos([...e.target.files]) });
-  const libInput = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true, onchange: (e) => addPhotos([...e.target.files]) });
+  // iPhones only open the camera reliably when the tap lands on the file input itself,
+  // so each button is a <label> wrapping a see-through input (not a hidden one).
+  const onPick = (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (files.length) addPhotos(files);
+  };
+  const camInput = h('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'file-overlay', onchange: onPick });
+  const libInput = h('input', { type: 'file', accept: 'image/*', multiple: true, class: 'file-overlay', onchange: onPick });
 
   const gpsNote = h('span', { class: 'muted' }, s.gps ? `GPS saved (${s.gps.lat.toFixed(5)}, ${s.gps.lng.toFixed(5)})` : '');
 
   const form = h('form', { class: 'form' },
     h('div', { class: 'photo-actions' },
-      h('button', { type: 'button', class: 'btn primary', onclick: () => camInput.click() }, '📷 Take photo'),
-      h('button', { type: 'button', class: 'btn', onclick: () => libInput.click() }, 'Choose photos'),
-      camInput, libInput),
+      h('label', { class: 'btn primary file-btn' }, '📷 Take photo', camInput),
+      h('label', { class: 'btn file-btn' }, 'Choose photos', libInput)),
     gallery,
     field('What is the snag?', h('input', { name: 'title', required: true, value: s.title, placeholder: 'e.g. Socket faceplate cracked' })),
     field('Location (level / room)', h('input', { name: 'location', value: s.location, placeholder: 'e.g. L2 / Room 2.14', list: 'locations' })),
@@ -389,6 +425,7 @@ async function viewSnag(projectId, snagId) {
     Object.assign(s, fd, { photoIds: pendingPhotoIds, updatedAt: now });
     s.createdAt ||= now;
     await db.put('snags', s);
+    if (isNew) await db.del('settings', draftKey);
     await db.setSetting('lastLocation:' + projectId, s.location);
     project.updatedAt = now;
     await db.put('projects', project);
