@@ -1,5 +1,5 @@
 // Keeps the app working with no signal on site.
-const CACHE = 'snagging-v3';
+const CACHE = 'snagging-v4';
 const FILES = [
   './',
   './index.html',
@@ -7,6 +7,10 @@ const FILES = [
   './js/app.js',
   './js/db.js',
   './js/importer.js',
+  './js/config.js',
+  './js/auth.js',
+  './js/sync.js',
+  './vendor/msal-browser.min.js',
   './manifest.webmanifest',
   './icon.svg',
   './icon-192.png',
@@ -30,8 +34,11 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  // Sign-in pages and SharePoint data must always come fresh from the network.
+  if (url.pathname.endsWith('/redirect.html')) return;
   if (url.origin !== location.origin) {
-    // e.g. the Excel reader library: cache it after first use.
+    if (url.hostname !== 'cdn.sheetjs.com') return;
+    // The Excel reader library: cache it after first use.
     e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => {
       const copy = res.clone();
       caches.open(CACHE).then((c) => c.put(req, copy));

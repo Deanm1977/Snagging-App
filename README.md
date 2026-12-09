@@ -13,7 +13,7 @@ A phone-friendly snagging app for commercial electrical projects. It runs in the
 - **Import client snag lists**: open the Excel or CSV attachment from the client's email and the app picks out the columns (ref, room, description, trade, status, due date). It can import only your trade, and re-importing an updated list skips items you already have.
 - **Backup / restore**: everything, photos included, in one file you can save to OneDrive.
 
-All data is stored on the phone itself. Nothing is sent anywhere until the integrations below are switched on.
+On its own, all data is stored on the phone. With team mode switched on, people sign in with Microsoft 365 and snags and photos are shared through SharePoint (see [docs/TEAM-SETUP.md](docs/TEAM-SETUP.md)).
 
 ## Putting it on your phone
 
@@ -37,6 +37,9 @@ Then open http://localhost:8000. The service worker (offline mode) only runs ove
 - `js/app.js`: screens (projects, snags, report, import, settings)
 - `js/db.js`: on-device storage (IndexedDB)
 - `js/importer.js`: reads client snag lists from Excel/CSV
+- `js/config.js`: team settings (Microsoft 365 app ID, SharePoint site)
+- `js/auth.js`, `redirect.html`, `vendor/`: Microsoft 365 sign-in (MSAL 5.30.0)
+- `js/sync.js`: sharing with SharePoint, offline-first
 - `sw.js`, `manifest.webmanifest`: offline support and home screen install
 
 ## Integrations

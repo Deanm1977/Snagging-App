@@ -6,3 +6,8 @@
   for = "/sw.js"
   [headers.values]
     Cache-Control = "no-cache"
+
+[[headers]]
+  for = "/redirect.html"
+  [headers.values]
+    Cache-Control = "no-store"

@@ -46,4 +46,4 @@ What's needed:
 
 ## 3. Sharing between phones
 
-Right now each phone has its own data. To let a team share one list, the same small server would store snags and photos centrally (for example in SharePoint or an Azure database) and the app would sync when it has signal. This is the natural partner to the Procore and Outlook work, since all three need that server.
+Done: Microsoft 365 sign-in and SharePoint sync, with no server needed. See [TEAM-SETUP.md](TEAM-SETUP.md).

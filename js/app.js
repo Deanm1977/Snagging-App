@@ -1,5 +1,8 @@
 import * as db from './db.js';
 import { fileToRows, detectColumns, rowsToSnags } from './importer.js';
+import { teamMode } from './config.js';
+import * as auth from './auth.js';
+import * as sync from './sync.js';
 
 const STATUSES = ['Open', 'In progress', 'Ready for inspection', 'Closed'];
 const PRIORITIES = ['High', 'Medium', 'Low'];
@@ -37,6 +40,17 @@ function url(blob) {
 
 function freeUrls() {
   while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
+}
+
+// Gets a photo from the phone, or from SharePoint if a colleague took it.
+async function loadPhoto(pid, snag) {
+  const ph = await db.get('photos', pid);
+  if (ph || !teamMode() || !snag) return ph;
+  return sync.fetchPhoto(pid, snag);
+}
+
+function userName() {
+  return (teamMode() && auth.currentUser()?.name) || '';
 }
 
 function toast(msg) {
@@ -258,7 +272,7 @@ async function viewProject(id) {
     for (const s of shown) {
       const thumb = h('div', { class: 'thumb' });
       const pid = firstPhotos.get(s.id);
-      if (pid) db.get('photos', pid).then((ph) => ph && thumb.append(h('img', { src: url(ph.blob), alt: '' })));
+      if (pid) loadPhoto(pid, s).then((ph) => ph && thumb.append(h('img', { src: url(ph.blob), alt: '' })));
       list.append(h('a', { class: 'card snag', href: `#/snag/${id}/${s.id}` },
         thumb,
         h('div', { class: 'snag-body' },
@@ -317,12 +331,12 @@ async function viewSnag(projectId, snagId) {
   async function renderGallery() {
     gallery.replaceChildren();
     for (const pid of pendingPhotoIds) {
-      const ph = await db.get('photos', pid);
+      const ph = await loadPhoto(pid, s);
       if (!ph) continue;
       const src = url(ph.blob);
       gallery.append(h('div', { class: 'photo' },
         h('img', { src, alt: 'Snag photo', onclick: () => window.open(src, '_blank') }),
-        ph.kind === 'after' && h('span', { class: 'photo-tag' }, 'After'),
+        (ph.kind === 'after' || s.afterPhotoIds?.includes(pid)) && h('span', { class: 'photo-tag' }, 'After'),
         h('button', { type: 'button', class: 'remove', 'aria-label': 'Remove photo', onclick: async () => {
           if (!confirm('Remove this photo?')) return;
           pendingPhotoIds.splice(pendingPhotoIds.indexOf(pid), 1);
@@ -342,7 +356,7 @@ async function viewSnag(projectId, snagId) {
       for (const f of files) {
         const blob = await compressImage(f);
         const pid = db.uid();
-        await db.put('photos', { id: pid, snagId: s.id, blob, createdAt: new Date().toISOString() });
+        await db.put('photos', { id: pid, snagId: s.id, projectId, blob, createdAt: new Date().toISOString() });
         pendingPhotoIds.push(pid);
       }
       if (isNew) await db.setSetting(draftKey, { id: s.id, ref: s.ref });
@@ -432,8 +446,11 @@ async function viewSnag(projectId, snagId) {
       closeOut = true;
     }
     if (s.status === 'Closed' && fd.status !== 'Closed') s.history = [...(s.history || []), { at: now, text: 'Reopened' }];
-    if (!isNew && fd.status !== s.status) s.history = [...(s.history || []), { at: now, text: `Status ${s.status} → ${fd.status}` }];
-    if (isNew) s.history = [{ at: now, text: 'Logged' }];
+    if (!isNew && fd.status !== s.status) s.history = [...(s.history || []), { at: now, text: `Status ${s.status} → ${fd.status}${userName() ? ' (' + userName() + ')' : ''}` }];
+    if (isNew) {
+      s.history = [{ at: now, text: userName() ? `Logged by ${userName()}` : 'Logged' }];
+      s.createdBy = userName();
+    }
     Object.assign(s, fd, { photoIds: pendingPhotoIds, updatedAt: now });
     s.createdAt ||= now;
     await db.put('snags', s);
@@ -463,8 +480,8 @@ async function viewClose(projectId, snagId) {
   const after = h('div', { class: 'gallery' });
   const afterIds = [];
   for (const pid of s.photoIds || []) {
-    const ph = await db.get('photos', pid);
-    if (ph && ph.kind !== 'after') before.append(h('div', { class: 'photo' }, h('img', { src: url(ph.blob), alt: 'Before' })));
+    const ph = await loadPhoto(pid, s);
+    if (ph && ph.kind !== 'after' && !s.afterPhotoIds?.includes(pid)) before.append(h('div', { class: 'photo' }, h('img', { src: url(ph.blob), alt: 'Before' })));
   }
 
   async function renderAfter() {
@@ -491,7 +508,7 @@ async function viewClose(projectId, snagId) {
     try {
       for (const f of files) {
         const pid = db.uid();
-        await db.put('photos', { id: pid, snagId: s.id, kind: 'after', blob: await compressImage(f), createdAt: new Date().toISOString() });
+        await db.put('photos', { id: pid, snagId: s.id, projectId, kind: 'after', blob: await compressImage(f), createdAt: new Date().toISOString() });
         afterIds.push(pid);
       }
     } catch (err) {
@@ -500,7 +517,7 @@ async function viewClose(projectId, snagId) {
     renderAfter();
   };
 
-  const lastCloser = await db.getSetting('closedBy', await db.getSetting('defaultAssignee', ''));
+  const lastCloser = userName() || (await db.getSetting('closedBy', await db.getSetting('defaultAssignee', '')));
   const errorEl = h('p', { class: 'error', hidden: true });
   const form = h('form', { class: 'form' },
     h('div', {}, h('strong', {}, s.title), h('div', { class: 'muted' }, [s.location, s.trade].filter(Boolean).join(' · '))),
@@ -528,10 +545,10 @@ async function viewClose(projectId, snagId) {
     }
     const fd = Object.fromEntries(new FormData(form));
     const now = new Date().toISOString();
-    s.history = [...(s.history || []), { at: now, text: `Closed by ${fd.closedBy.trim()}` }];
+    s.history = [...(s.history || []), { at: now, text: `Closed by ${fd.closedBy.trim()}${userName() && userName() !== fd.closedBy.trim() ? ' (recorded by ' + userName() + ')' : ''}` }];
     Object.assign(s, {
       status: 'Closed', closedAt: now, closedBy: fd.closedBy.trim(), closeNote: fd.closeNote.trim(),
-      photoIds: [...(s.photoIds || []), ...afterIds], updatedAt: now,
+      photoIds: [...(s.photoIds || []), ...afterIds], afterPhotoIds: [...(s.afterPhotoIds || []), ...afterIds], updatedAt: now,
     });
     await db.put('snags', s);
     await db.setSetting('closedBy', s.closedBy);
@@ -601,9 +618,9 @@ async function viewReport(projectId) {
         const sec = h('section', { class: 'report-photos' }, h('h3', {}, `#${s.ref} ${s.title}`, s.location ? ` · ${s.location}` : ''));
         const groups = { before: [], after: [] };
         for (const pid of s.photoIds) {
-          const ph = await db.get('photos', pid);
+          const ph = await loadPhoto(pid, s);
           // Data URLs survive "Save as PDF" more reliably than blob URLs.
-          if (ph) groups[ph.kind === 'after' ? 'after' : 'before'].push(h('img', { src: await blobToDataURL(ph.blob), alt: '' }));
+          if (ph) groups[ph.kind === 'after' || s.afterPhotoIds?.includes(pid) ? 'after' : 'before'].push(h('img', { src: await blobToDataURL(ph.blob), alt: '' }));
         }
         if (groups.after.length) {
           sec.append(h('div', { class: 'before-after' },
@@ -713,10 +730,28 @@ async function viewSettings() {
     go('#/');
   } });
 
-  app.replaceChildren(form,
+  const team = teamMode() && h('div', { class: 'form' },
+    h('h2', {}, 'Team'),
+    h('p', {}, `Signed in as ${auth.currentUser()?.name || ''} (${auth.currentUser()?.email || ''})`),
+    h('p', { class: 'muted', id: 'sync-detail' }, syncText()),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn', onclick: () => sync.syncNow() }, 'Sync now'),
+      h('button', { class: 'btn danger', onclick: async () => {
+        const pending = sync.state.pending;
+        const msg = pending
+          ? `${pending} change(s) haven't reached SharePoint yet and will be lost. Sign out anyway?`
+          : 'Sign out? Snags and photos will be removed from this phone (they stay in SharePoint).';
+        if (!confirm(msg)) return;
+        indexedDB.deleteDatabase('snagging-app');
+        auth.signOut();
+      } }, 'Sign out')));
+
+  app.replaceChildren(form, team,
     h('div', { class: 'form' },
       h('h2', {}, 'Backup'),
-      h('p', { class: 'muted' }, 'Everything is stored on this phone. Make a backup regularly and save it to OneDrive or email it to yourself.'),
+      h('p', { class: 'muted' }, teamMode()
+        ? 'Snags and photos are saved to SharePoint. A backup file is only needed as an extra copy.'
+        : 'Everything is stored on this phone. Make a backup regularly and save it to OneDrive or email it to yourself.'),
       h('div', { class: 'actions' },
         h('button', { class: 'btn', onclick: async () => {
           const photos = await db.getAll('photos');
@@ -754,8 +789,76 @@ async function route() {
   }
 }
 
-window.addEventListener('hashchange', route);
-route();
+// ---------- team sync status ----------
+
+function syncText() {
+  const st = sync.state;
+  const time = st.lastSync ? st.lastSync.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '';
+  switch (st.status) {
+    case 'syncing': return 'Syncing…';
+    case 'ok': return st.pending ? `${st.pending} change(s) waiting to send` : `Synced ${time}`;
+    case 'offline': return st.pending ? `No signal: ${st.pending} change(s) will send later` : 'No signal: working offline';
+    case 'signin': return 'Tap to sign in again';
+    case 'error': return 'Sync problem: ' + st.message;
+    default: return '';
+  }
+}
+
+function renderSyncPill() {
+  let pill = document.getElementById('sync-pill');
+  if (!pill) {
+    pill = h('button', { id: 'sync-pill', class: 'sync-pill', onclick: () => {
+      if (sync.state.status === 'signin') auth.reauthenticate();
+      else if (sync.state.status === 'error') go('#/settings');
+      else sync.syncNow();
+    } });
+    document.querySelector('.topbar').append(pill);
+  }
+  const st = sync.state.status;
+  pill.className = 'sync-pill sync-' + st;
+  pill.textContent = { syncing: '⟳', ok: sync.state.pending ? '⇡' : '✓', offline: '⚡ Offline', signin: 'Sign in', error: '⚠' }[st] || '';
+  pill.title = syncText();
+  const detail = document.getElementById('sync-detail');
+  if (detail) detail.textContent = syncText();
+}
+
+function viewSignIn() {
+  setHeader('Snagging');
+  app.replaceChildren(h('div', { class: 'form signin' },
+    h('h2', {}, 'Sign in'),
+    h('p', {}, 'Use your Microsoft 365 work account. Subcontractors: use the email address you were invited with.'),
+    navigator.onLine
+      ? h('button', { class: 'btn primary', onclick: () => auth.signIn() }, 'Sign in with Microsoft')
+      : h('p', { class: 'error' }, 'You need signal to sign in the first time.')));
+}
+
+async function start() {
+  if (teamMode()) {
+    let account = null;
+    try {
+      account = await auth.initAuth();
+    } catch (e) {
+      console.error(e);
+    }
+    if (!account) {
+      viewSignIn();
+      window.addEventListener('online', viewSignIn);
+      return;
+    }
+    sync.events.addEventListener('status', renderSyncPill);
+    sync.events.addEventListener('remote-change', () => {
+      // Refresh lists with colleagues' changes, but never a form someone is filling in.
+      const view = location.hash.replace(/^#\/?/, '').split('/')[0];
+      if (['', 'project', 'report'].includes(view)) route();
+    });
+    renderSyncPill();
+    sync.startSync();
+  }
+  window.addEventListener('hashchange', route);
+  route();
+}
+
+start();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('./sw.js').catch(() => {});

@@ -4,6 +4,11 @@
 const DB_NAME = 'snagging-app';
 const DB_VERSION = 1;
 const STORES = ['projects', 'snags', 'photos', 'settings'];
+// Records in these stores are shared with the team (SharePoint) when sync is on.
+// Each local change is marked _dirty until it has been sent, and deletes leave a
+// small "deleted" marker so the deletion can be sent too.
+const SYNCED = ['projects', 'snags', 'photos'];
+export const changes = new EventTarget();
 
 let dbPromise = null;
 const memory = Object.fromEntries(STORES.map((s) => [s, new Map()]));
@@ -59,19 +64,46 @@ export async function isPersistent() {
   return !useMemory;
 }
 
-export async function getAll(store) {
+const live = (v) => v && !v.deleted;
+
+export async function getAll(store, { includeDeleted = false } = {}) {
   const s = await tx(store);
-  if (!s) return [...memory[store].values()];
-  return wrap(s.getAll());
+  const rows = s ? await wrap(s.getAll()) : [...memory[store].values()];
+  return includeDeleted ? rows : rows.filter(live);
 }
 
-export async function get(store, key) {
+export async function get(store, key, { includeDeleted = false } = {}) {
   const s = await tx(store);
-  if (!s) return memory[store].get(key);
-  return wrap(s.get(key));
+  const row = s ? await wrap(s.get(key)) : memory[store].get(key);
+  return includeDeleted || live(row) ? row : undefined;
 }
 
-export async function put(store, value) {
+// fromSync: the record came from SharePoint, so it doesn't need sending back.
+export async function put(store, value, { fromSync = false } = {}) {
+  if (SYNCED.includes(store)) {
+    value = { ...value, _dirty: !fromSync };
+    if (!fromSync) value.updatedAt = new Date().toISOString();
+  }
+  const result = await rawPut(store, value);
+  if (SYNCED.includes(store) && !fromSync) changes.dispatchEvent(new Event('change'));
+  return result;
+}
+
+// After sending a record: store its SharePoint details and clear _dirty,
+// unless it was edited again while it was being sent.
+export async function markSynced(store, id, sentUpdatedAt, extra = {}) {
+  const row = await get(store, id, { includeDeleted: true });
+  if (!row) return;
+  if (row.deleted && row.updatedAt === sentUpdatedAt) return hardDel(store, id);
+  const still = row.updatedAt === sentUpdatedAt;
+  await rawPut(store, { ...row, ...extra, _dirty: still ? false : row._dirty });
+}
+
+export async function getDirty(store) {
+  return (await getAll(store, { includeDeleted: true })).filter((r) => r._dirty);
+}
+
+async function rawPut(store, value) {
   const s = await tx(store, 'readwrite');
   const key = value.id ?? value.key;
   if (!s) {
@@ -81,16 +113,30 @@ export async function put(store, value) {
   return wrap(s.put(value));
 }
 
-export async function del(store, key) {
+export async function del(store, key, { fromSync = false } = {}) {
+  if (SYNCED.includes(store) && !fromSync) {
+    const row = await get(store, key, { includeDeleted: true });
+    if (!row) return;
+    // Never synced: nothing to tell the team, just remove it.
+    if (!row.spItemId && !row.uploaded) return hardDel(store, key);
+    const { blob, ...rest } = row;
+    await rawPut(store, { ...rest, deleted: true, _dirty: true, updatedAt: new Date().toISOString() });
+    changes.dispatchEvent(new Event('change'));
+    return;
+  }
+  return hardDel(store, key);
+}
+
+async function hardDel(store, key) {
   const s = await tx(store, 'readwrite');
   if (!s) return memory[store].delete(key);
   return wrap(s.delete(key));
 }
 
-export async function getByIndex(store, index, value) {
+export async function getByIndex(store, index, value, { includeDeleted = false } = {}) {
   const s = await tx(store);
-  if (!s) return [...memory[store].values()].filter((v) => v[index] === value);
-  return wrap(s.index(index).getAll(value));
+  const rows = s ? await wrap(s.index(index).getAll(value)) : [...memory[store].values()].filter((v) => v[index] === value);
+  return includeDeleted ? rows : rows.filter(live);
 }
 
 export async function getSetting(key, fallback = null) {
