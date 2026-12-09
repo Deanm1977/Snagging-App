@@ -103,6 +103,12 @@ textarea { resize: vertical; }
 .photo img { width: 100%; height: 100%; object-fit: cover; cursor: zoom-in; }
 .photo .remove { position: absolute; top: 4px; right: 4px; width: 28px; height: 28px; border-radius: 50%; border: 0; background: rgba(0,0,0,.6); color: #fff; font-size: 18px; line-height: 1; cursor: pointer; }
 
+.photo-tag { position: absolute; left: 4px; bottom: 4px; background: var(--closed); color: #fff; font-size: 0.7rem; font-weight: 700; padding: 2px 6px; border-radius: 6px; }
+.label { font-size: 0.9rem; font-weight: 600; color: #374151; margin-bottom: 6px; }
+.btn.close-btn { background: var(--closed); border-color: var(--closed); color: #fff; }
+.closed-box { background: #e2f5e8; border: 1px solid #b7e2c4; border-radius: 10px; padding: 10px 12px; color: #14532d; display: flex; flex-direction: column; gap: 4px; }
+.before-after { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.report-grid.two { grid-template-columns: repeat(2, 1fr); }
 .history ul { padding-left: 18px; margin: 6px 0 0; font-size: 0.9rem; color: var(--muted); }
 .import-list { max-height: 280px; overflow: auto; padding-left: 18px; font-size: 0.9rem; }
 

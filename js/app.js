@@ -322,6 +322,7 @@ async function viewSnag(projectId, snagId) {
       const src = url(ph.blob);
       gallery.append(h('div', { class: 'photo' },
         h('img', { src, alt: 'Snag photo', onclick: () => window.open(src, '_blank') }),
+        ph.kind === 'after' && h('span', { class: 'photo-tag' }, 'After'),
         h('button', { type: 'button', class: 'remove', 'aria-label': 'Remove photo', onclick: async () => {
           if (!confirm('Remove this photo?')) return;
           pendingPhotoIds.splice(pendingPhotoIds.indexOf(pid), 1);
@@ -384,6 +385,10 @@ async function viewSnag(projectId, snagId) {
       field('Due date', h('input', { type: 'date', name: 'dueDate', value: s.dueDate || '' }))),
     field('Assigned to', h('input', { name: 'assignee', value: s.assignee, placeholder: 'Engineer or company' })),
     field('Notes', h('textarea', { name: 'description', rows: 3 }, s.description || '')),
+    s.status === 'Closed' && h('div', { class: 'closed-box' },
+      h('strong', {}, `✓ Closed ${fmtDate(s.closedAt)}${s.closedBy ? ' by ' + s.closedBy : ''}`),
+      s.closeNote && h('div', {}, s.closeNote),
+      h('div', { class: 'muted' }, 'To reopen, change Status and save.')),
     s.clientRef && h('p', { class: 'muted' }, `Client ref: ${s.clientRef}`),
     s.procoreId && h('p', { class: 'muted' }, `Procore item: ${s.procoreId}`),
     h('div', { class: 'row' },
@@ -399,6 +404,7 @@ async function viewSnag(projectId, snagId) {
     h('div', { class: 'actions sticky' },
       h('button', { class: 'btn primary', type: 'submit' }, isNew ? 'Save snag' : 'Save changes'),
       isNew && h('button', { class: 'btn', type: 'submit', name: 'again', value: '1' }, 'Save & add another'),
+      !isNew && s.status !== 'Closed' && h('button', { class: 'btn close-btn', type: 'submit', name: 'closeout', value: '1' }, '✓ Close out'),
       !isNew && h('button', { class: 'btn danger', type: 'button', onclick: async () => {
         if (!confirm('Delete this snag?')) return;
         await deleteSnag(s.id);
@@ -419,9 +425,15 @@ async function viewSnag(projectId, snagId) {
     const again = e.submitter?.name === 'again';
     const fd = Object.fromEntries(new FormData(form));
     const now = new Date().toISOString();
+    // Closing always goes through the close-out screen (after photo, note, who closed it).
+    let closeOut = e.submitter?.name === 'closeout';
+    if (fd.status === 'Closed' && s.status !== 'Closed') {
+      fd.status = isNew ? 'Open' : s.status;
+      closeOut = true;
+    }
+    if (s.status === 'Closed' && fd.status !== 'Closed') s.history = [...(s.history || []), { at: now, text: 'Reopened' }];
     if (!isNew && fd.status !== s.status) s.history = [...(s.history || []), { at: now, text: `Status ${s.status} → ${fd.status}` }];
     if (isNew) s.history = [{ at: now, text: 'Logged' }];
-    if (fd.status === 'Closed' && s.status !== 'Closed') s.closedAt = now;
     Object.assign(s, fd, { photoIds: pendingPhotoIds, updatedAt: now });
     s.createdAt ||= now;
     await db.put('snags', s);
@@ -429,6 +441,7 @@ async function viewSnag(projectId, snagId) {
     await db.setSetting('lastLocation:' + projectId, s.location);
     project.updatedAt = now;
     await db.put('projects', project);
+    if (closeOut) return go(`#/close/${projectId}/${s.id}`);
     toast(`Snag #${s.ref} saved`);
     if (again) {
       if (location.hash === `#/snag/${projectId}/new`) route();
@@ -440,6 +453,97 @@ async function viewSnag(projectId, snagId) {
   renderGallery();
 }
 
+async function viewClose(projectId, snagId) {
+  const project = await db.get('projects', projectId);
+  const s = await db.get('snags', snagId);
+  if (!project || !s) return go(`#/project/${projectId}`);
+  setHeader(`Close out #${s.ref}`, `#/snag/${projectId}/${snagId}`);
+
+  const before = h('div', { class: 'gallery' });
+  const after = h('div', { class: 'gallery' });
+  const afterIds = [];
+  for (const pid of s.photoIds || []) {
+    const ph = await db.get('photos', pid);
+    if (ph && ph.kind !== 'after') before.append(h('div', { class: 'photo' }, h('img', { src: url(ph.blob), alt: 'Before' })));
+  }
+
+  async function renderAfter() {
+    after.replaceChildren();
+    for (const pid of afterIds) {
+      const ph = await db.get('photos', pid);
+      if (!ph) continue;
+      after.append(h('div', { class: 'photo' },
+        h('img', { src: url(ph.blob), alt: 'After' }),
+        h('button', { type: 'button', class: 'remove', 'aria-label': 'Remove photo', onclick: async () => {
+          afterIds.splice(afterIds.indexOf(pid), 1);
+          await db.del('photos', pid);
+          renderAfter();
+        } }, '×')));
+    }
+  }
+
+  const onPick = async (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    if (!files.length) return;
+    errorEl.hidden = true;
+    toast('Adding photo…');
+    try {
+      for (const f of files) {
+        const pid = db.uid();
+        await db.put('photos', { id: pid, snagId: s.id, kind: 'after', blob: await compressImage(f), createdAt: new Date().toISOString() });
+        afterIds.push(pid);
+      }
+    } catch (err) {
+      toast('Could not save the photo: ' + err.message);
+    }
+    renderAfter();
+  };
+
+  const lastCloser = await db.getSetting('closedBy', await db.getSetting('defaultAssignee', ''));
+  const errorEl = h('p', { class: 'error', hidden: true });
+  const form = h('form', { class: 'form' },
+    h('div', {}, h('strong', {}, s.title), h('div', { class: 'muted' }, [s.location, s.trade].filter(Boolean).join(' · '))),
+    before.childElementCount > 0 && h('div', {}, h('div', { class: 'label' }, 'Before'), before),
+    h('div', { class: 'label' }, 'After photo (required)'),
+    h('div', { class: 'photo-actions' },
+      h('label', { class: 'btn primary file-btn' }, '📷 Take after photo',
+        h('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'file-overlay', onchange: onPick })),
+      h('label', { class: 'btn file-btn' }, 'Choose photo',
+        h('input', { type: 'file', accept: 'image/*', multiple: true, class: 'file-overlay', onchange: onPick }))),
+    after,
+    field('Close-out note', h('textarea', { name: 'closeNote', rows: 3, required: true, placeholder: 'e.g. Faceplate replaced and tested' })),
+    field('Closed by', h('input', { name: 'closedBy', required: true, value: lastCloser, placeholder: 'Your name' })),
+    errorEl,
+    h('div', { class: 'actions sticky' },
+      h('button', { class: 'btn close-btn', type: 'submit' }, '✓ Close snag'),
+      h('a', { class: 'btn', href: `#/snag/${projectId}/${snagId}` }, 'Cancel')));
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!afterIds.length) {
+      errorEl.textContent = 'Please add an after photo before closing.';
+      errorEl.hidden = false;
+      return;
+    }
+    const fd = Object.fromEntries(new FormData(form));
+    const now = new Date().toISOString();
+    s.history = [...(s.history || []), { at: now, text: `Closed by ${fd.closedBy.trim()}` }];
+    Object.assign(s, {
+      status: 'Closed', closedAt: now, closedBy: fd.closedBy.trim(), closeNote: fd.closeNote.trim(),
+      photoIds: [...(s.photoIds || []), ...afterIds], updatedAt: now,
+    });
+    await db.put('snags', s);
+    await db.setSetting('closedBy', s.closedBy);
+    project.updatedAt = now;
+    await db.put('projects', project);
+    toast(`Snag #${s.ref} closed`);
+    go(`#/project/${projectId}`);
+  };
+
+  app.replaceChildren(form);
+}
+
 async function deleteSnag(id) {
   const s = await db.get('snags', id);
   for (const pid of s?.photoIds || []) await db.del('photos', pid);
@@ -447,11 +551,11 @@ async function deleteSnag(id) {
 }
 
 function exportCSV(project, snags) {
-  const cols = ['Ref', 'Client ref', 'Title', 'Description', 'Location', 'Trade', 'Priority', 'Status', 'Assigned to', 'Due date', 'Created', 'Closed', 'Photos', 'GPS'];
+  const cols = ['Ref', 'Client ref', 'Title', 'Description', 'Location', 'Trade', 'Priority', 'Status', 'Assigned to', 'Due date', 'Created', 'Closed', 'Closed by', 'Close-out note', 'Photos', 'GPS'];
   const lines = [cols.join(',')];
   for (const s of snags) {
     lines.push([s.ref, s.clientRef, s.title, s.description, s.location, s.trade, s.priority, s.status, s.assignee, s.dueDate,
-      s.createdAt?.slice(0, 10), s.closedAt?.slice(0, 10), s.photoIds?.length || 0, s.gps ? `${s.gps.lat},${s.gps.lng}` : ''].map(csvCell).join(','));
+      s.createdAt?.slice(0, 10), s.closedAt?.slice(0, 10), s.closedBy, s.closeNote, s.photoIds?.length || 0, s.gps ? `${s.gps.lat},${s.gps.lng}` : ''].map(csvCell).join(','));
   }
   const name = `${project.name.replace(/[^\w-]+/g, '_')}_snags_${new Date().toISOString().slice(0, 10)}.csv`;
   shareOrDownload(name, '﻿' + lines.join('\r\n'), 'text/csv');
@@ -487,18 +591,27 @@ async function viewReport(projectId) {
         h('tbody', {}, snags.map((s) => h('tr', {},
           h('td', {}, s.ref + (s.clientRef ? ` (${s.clientRef})` : '')),
           h('td', {}, h('strong', {}, s.title), s.description ? h('div', { class: 'muted' }, s.description) : ''),
-          h('td', {}, s.location), h('td', {}, s.trade), h('td', {}, s.status), h('td', {}, fmtDate(s.dueDate)))))));
+          h('td', {}, s.location), h('td', {}, s.trade), h('td', {}, s.status,
+            s.status === 'Closed' && h('div', { class: 'muted' }, [fmtDate(s.closedAt), s.closedBy].filter(Boolean).join(' · ')),
+            s.status === 'Closed' && s.closeNote && h('div', { class: 'muted' }, s.closeNote)),
+          h('td', {}, fmtDate(s.dueDate)))))));
     if (opts.photos) {
       for (const s of snags) {
         if (!s.photoIds?.length) continue;
         const sec = h('section', { class: 'report-photos' }, h('h3', {}, `#${s.ref} ${s.title}`, s.location ? ` · ${s.location}` : ''));
-        const grid = h('div', { class: 'report-grid' });
+        const groups = { before: [], after: [] };
         for (const pid of s.photoIds) {
           const ph = await db.get('photos', pid);
           // Data URLs survive "Save as PDF" more reliably than blob URLs.
-          if (ph) grid.append(h('img', { src: await blobToDataURL(ph.blob), alt: '' }));
+          if (ph) groups[ph.kind === 'after' ? 'after' : 'before'].push(h('img', { src: await blobToDataURL(ph.blob), alt: '' }));
         }
-        sec.append(grid);
+        if (groups.after.length) {
+          sec.append(h('div', { class: 'before-after' },
+            h('div', {}, h('div', { class: 'label' }, 'Before'), h('div', { class: 'report-grid two' }, groups.before.length ? groups.before : h('p', { class: 'muted' }, 'No photo'))),
+            h('div', {}, h('div', { class: 'label' }, `After${s.closedBy ? ' · ' + s.closedBy : ''}`), h('div', { class: 'report-grid two' }, groups.after))));
+        } else {
+          sec.append(h('div', { class: 'report-grid' }, groups.before));
+        }
         body.append(sec);
       }
     }
@@ -629,6 +742,7 @@ async function route() {
       case 'project': return await viewProject(parts[1]);
       case 'project-edit': return await viewProjectEdit(parts[1]);
       case 'snag': return await viewSnag(parts[1], parts[2]);
+      case 'close': return await viewClose(parts[1], parts[2]);
       case 'report': return await viewReport(parts[1]);
       case 'import': return await viewImport(parts[1]);
       case 'settings': return await viewSettings();
