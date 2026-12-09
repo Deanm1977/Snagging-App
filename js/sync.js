@@ -349,7 +349,19 @@ export function scheduleSync(ms = 3000) {
   timer = setTimeout(syncNow, ms);
 }
 
-export function startSync() {
+// Snags logged before team mode was switched on have never been sent: queue them once.
+async function queueExistingData() {
+  if (await db.getSetting('teamMigrated')) return;
+  for (const store of ['projects', 'snags', 'photos']) {
+    for (const rec of await db.getAll(store)) {
+      if (!rec.spItemId && !rec.uploaded && rec._dirty === undefined) await db.put(store, rec);
+    }
+  }
+  await db.setSetting('teamMigrated', true);
+}
+
+export async function startSync() {
+  await queueExistingData();
   db.changes.addEventListener('change', async () => {
     setState({ pending: await countPending() });
     scheduleSync();
